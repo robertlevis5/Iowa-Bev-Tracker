@@ -1,18 +1,22 @@
 #!/usr/bin/env python3
 """
-Weekly Iowa Liquor Sales keyword report.
+Weekly Iowa Liquor Sales report: whiskey at Cedar Rapids stores.
 
-Downloads the current year's full Iowa Liquor Sales file (a ZIP of CSV
-parts) from the Iowa Data Hub (idh-be.iowa.gov) and filters locally for rows where the Store Name or
-Vendor Name matches any target keyword, then writes an HTML + CSV report.
+Downloads the current year's full Iowa Liquor Sales file (a ZIP of CSV parts)
+from the Iowa Data Hub (idh-be.iowa.gov), keeps rows where the store is in one
+of the CITIES and the liquor category is a whiskey category, and writes an
+HTML + CSV report. The HTML page has totals plus a searchable, sortable table,
+so you can look up any brand or product across all the local stores.
 
 Notes:
 - Iowa's open-data platform migrated in 2026 to a new "Iowa Data Hub" that
   only offers full-file downloads, one dataset per calendar year, so this
   script downloads the whole file and filters it in Python.
-- The state publishes this data with roughly a two-week lag, so the report
-  looks back LOOKBACK_DAYS from today (not just 7), and if that window is
-  empty it shows the most recent matching records instead.
+- The state's data runs behind, so the report window is counted back from the
+  newest date in the data (not from today). If nothing falls in the window it
+  shows the most recent matching records instead.
+- In this dataset, "store" is the retailer that bought the product and
+  "vendor" is the supplier/brand owner (e.g. Diageo, Heaven Hill).
 """
 
 import csv
@@ -38,9 +42,26 @@ KNOWN_YEAR_DATASET_IDS = {
 
 BASE_URL = "https://idh-be.iowa.gov/api/v1/datasets/{id}/rows.csv"
 
-KEYWORDS = [
-    "Westside Spirits",
-    "Benz Distributing",
+# Which stores to include: any store whose city is in this list (case and
+# extra spaces are ignored). Add nearby cities here, e.g. "MARION", "HIAWATHA".
+CITIES = [
+    "Cedar Rapids",
+]
+
+# Which liquor categories to include: a category is kept if its name CONTAINS
+# any of these words. "WHISK" catches both WHISKIES and WHISKEY, so it covers
+# bourbon, scotch, Irish, Canadian, rye, Tennessee, corn and blended whiskies.
+CATEGORY_KEYWORDS = [
+    "WHISK",
+    "BOURBON",
+    "SCOTCH",
+]
+
+# ...but drop a category if its name contains any of these. "WHISKEY LIQUEUR"
+# (Fireball-style products) is a liqueur, so it is excluded by default.
+# Remove "LIQUEUR" from this list to include those products.
+CATEGORY_EXCLUDE = [
+    "LIQUEUR",
 ]
 
 # The report window covers this many days of data, counted back from the NEWEST
@@ -60,20 +81,24 @@ FIELD_ALIASES = {
     "date": ["date", "orderedon"],
     "store_name": ["storename", "name"],
     "city": ["city", "storecity"],
+    "category_name": ["categoryname", "category"],
     "vendor_name": ["vendorname", "vendor"],
     "item_description": ["itemdescription", "imdesc", "itemname", "item"],
+    "bottle_ml": ["bottlevolumeml", "bottlesize", "volumeml"],
     "bottles_sold": ["bottlessold", "salesbottles"],
     "sale_dollars": ["saledollars", "salesdollars", "sale"],
 }
-REQUIRED_FIELDS = ["date", "store_name", "vendor_name"]
+REQUIRED_FIELDS = ["date", "store_name", "city", "category_name"]
 
 REPORT_COLUMNS = [
     ("date", "Date"),
-    ("store_name", "Store Name"),
+    ("store_name", "Store"),
     ("city", "City"),
-    ("vendor_name", "Vendor Name"),
+    ("category_name", "Category"),
     ("item_description", "Item"),
-    ("bottles_sold", "Bottles Sold"),
+    ("bottle_ml", "Size (mL)"),
+    ("vendor_name", "Vendor"),
+    ("bottles_sold", "Bottles"),
     ("sale_dollars", "Sale ($)"),
 ]
 
@@ -183,13 +208,23 @@ def norm_text(s):
     return " ".join((s or "").upper().split())
 
 
-def matches_keywords(store, vendor, keywords):
-    store_n, vendor_n = norm_text(store), norm_text(vendor)
-    for kw in keywords:
-        kw_n = norm_text(kw)
-        if kw_n in store_n or kw_n in vendor_n:
-            return True
-    return False
+def target_cities():
+    return {norm_text(c) for c in CITIES}
+
+
+def category_included(category):
+    c = norm_text(category)
+    if any(norm_text(x) in c for x in CATEGORY_EXCLUDE):
+        return False
+    return any(norm_text(k) in c for k in CATEGORY_KEYWORDS)
+
+
+def filter_description():
+    return (
+        f"categories containing {', '.join(CATEGORY_KEYWORDS)}"
+        + (f" (excluding {', '.join(CATEGORY_EXCLUDE)})" if CATEGORY_EXCLUDE else "")
+        + f" &middot; stores in {', '.join(c.title() for c in CITIES)}"
+    )
 
 
 def parse_date(value):
@@ -210,6 +245,7 @@ def parse_date(value):
 def fetch_rows():
     csv.field_size_limit(10_000_000)
     path, dataset_id = fetch_current_year_file()
+    cities = target_cities()
 
     total = 0
     bad_dates = 0
@@ -217,6 +253,9 @@ def fetch_rows():
     newest_date = None
     all_matches = []
     printed_sample = False
+    city_counts = {}          # every city in the file (for diagnostics)
+    target_cat_counts = {}    # categories among rows in the target cities
+    target_city_rows = 0
 
     try:
         for part_name, reader in iter_csv_readers(path):
@@ -247,9 +286,15 @@ def fetch_rows():
                 if newest_date is None or d > newest_date:
                     newest_date = d
 
-                store = raw.get(colmap["store_name"], "")
-                vendor = raw.get(colmap["vendor_name"], "")
-                if matches_keywords(store, vendor, KEYWORDS):
+                city_n = norm_text(raw.get(colmap["city"], ""))
+                city_counts[city_n] = city_counts.get(city_n, 0) + 1
+                if city_n not in cities:
+                    continue
+                target_city_rows += 1
+
+                category = raw.get(colmap["category_name"], "")
+                target_cat_counts[category] = target_cat_counts.get(category, 0) + 1
+                if category_included(category):
                     row = {field: raw.get(col, "") for field, col in colmap.items()}
                     row["date"] = d.isoformat()
                     row["_d"] = d
@@ -267,6 +312,20 @@ def fetch_rows():
             f"Could not parse any dates. Example value: {sample_bad_date!r}. "
             "Update parse_date() in weekly_report.py."
         )
+    if target_city_rows == 0:
+        word = norm_text(CITIES[0]).split()[0] if CITIES else ""
+        close = sorted(c for c in city_counts if word and word in c)[:25]
+        raise RuntimeError(
+            f"No rows found for cities {CITIES}. City names containing "
+            f"{word!r} in the data: {close}. Update CITIES in weekly_report.py."
+        )
+
+    print(f"Categories among rows in {CITIES} (* = included in the report):")
+    for cat, n in sorted(target_cat_counts.items(), key=lambda kv: -kv[1]):
+        print(f"  {'*' if category_included(cat) else ' '} {cat}: {n:,}")
+    if not all_matches:
+        print("WARNING: no rows matched the category filter. Check the list above "
+              "and adjust CATEGORY_KEYWORDS / CATEGORY_EXCLUDE.")
 
     window_end = newest_date
     window_start = window_end - dt.timedelta(days=LOOKBACK_DAYS)
@@ -276,11 +335,11 @@ def fetch_rows():
     all_matches.sort(key=lambda r: r["_d"], reverse=True)
 
     print(f"Dataset {dataset_id}: {total:,} rows scanned "
-          f"({bad_dates:,} with unreadable dates)")
+          f"({bad_dates:,} with unreadable dates), {target_city_rows:,} in target cities")
     print(f"Newest date in dataset: {newest_date}")
-    print(f"Total keyword matches in file: {len(all_matches)}")
+    print(f"Total matching rows in file: {len(all_matches):,}")
     print(f"State data is {lag_days} day(s) behind today")
-    print(f"Matches {window_start.isoformat()} to {window_end.isoformat()}: {len(in_window)}")
+    print(f"Matches {window_start.isoformat()} to {window_end.isoformat()}: {len(in_window):,}")
 
     return {
         "rows": in_window,
@@ -290,6 +349,7 @@ def fetch_rows():
         "lag_days": lag_days,
         "newest_date": newest_date.isoformat() if newest_date else "unknown",
         "total_rows": total,
+        "city_rows": target_city_rows,
         "total_matches": len(all_matches),
         "dataset_id": dataset_id,
     }
@@ -301,7 +361,7 @@ def esc(v):
     return html.escape(str(v)) if v is not None else ""
 
 
-NUMERIC_KEYS = {"bottles_sold", "sale_dollars"}
+NUMERIC_KEYS = {"bottles_sold", "sale_dollars", "bottle_ml"}
 
 
 def to_number(v):
@@ -325,22 +385,24 @@ def summarize(rows, key):
     return sorted(agg.values(), key=lambda a: a["dollars"], reverse=True)
 
 
-def summary_html(title, items, label):
+def summary_html(title, items, label, limit=None):
+    shown = items[:limit] if limit else items
     body = "".join(
         f"<tr><td>{esc(a['name'])}</td><td class=\"num\">{a['rows']:,}</td>"
         f"<td class=\"num\">{a['bottles']:,.0f}</td>"
         f"<td class=\"num\">${a['dollars']:,.2f}</td></tr>"
-        for a in items
+        for a in shown
     )
     total_rows = sum(a["rows"] for a in items)
     total_bottles = sum(a["bottles"] for a in items)
     total_dollars = sum(a["dollars"] for a in items)
+    heading = title + (f" (top {limit} of {len(items):,})" if limit and len(items) > limit else "")
     return (
-        f"<div class=\"summary\"><h2>{esc(title)}</h2>"
+        f"<div class=\"summary\"><h2>{esc(heading)}</h2>"
         f"<div class=\"scroll\"><table><thead><tr><th>{esc(label)}</th><th class=\"num\">Rows</th>"
         f"<th class=\"num\">Bottles</th><th class=\"num\">Sales ($)</th></tr></thead>"
         f"<tbody>{body}</tbody>"
-        f"<tfoot><tr><td>Total</td><td class=\"num\">{total_rows:,}</td>"
+        f"<tfoot><tr><td>Total (all)</td><td class=\"num\">{total_rows:,}</td>"
         f"<td class=\"num\">{total_bottles:,.0f}</td>"
         f"<td class=\"num\">${total_dollars:,.2f}</td></tr></tfoot>"
         f"</table></div></div>"
@@ -442,22 +504,23 @@ PAGE_JS = """
 """
 
 
-def build_html_report(result, keywords):
+def build_html_report(result):
     today_str = dt.date.today().isoformat()
-    keyword_list = ", ".join(esc(k) for k in keywords)
     rows = result["rows"]
 
     if rows:
         summaries = (
             '<div class="summaries">'
+            + summary_html("Totals by category", summarize(rows, "category_name"), "Category")
             + summary_html("Totals by store", summarize(rows, "store_name"), "Store")
-            + summary_html("Totals by vendor", summarize(rows, "vendor_name"), "Vendor")
+            + summary_html("Top products", summarize(rows, "item_description"), "Product", limit=25)
+            + summary_html("Top vendors", summarize(rows, "vendor_name"), "Vendor", limit=15)
             + "</div>"
         )
         main_section = (
             "<h2>All matching records</h2>"
             '<div class="tools"><input id="search" type="search" '
-            'placeholder="Search store, vendor, item, city..." aria-label="Search records">'
+            'placeholder="Search brand, product, store, category..." aria-label="Search records">'
             '<span id="count"></span></div>'
             '<p class="note">Click a column heading to sort.</p>'
             + table_html(rows, table_id="data")
@@ -476,18 +539,18 @@ def build_html_report(result, keywords):
     return (
         "<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n"
         "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n"
-        f"<title>Iowa Liquor Sales Keyword Report — {today_str}</title>\n"
+        f"<title>Iowa Whiskey Sales Report — {today_str}</title>\n"
         f"<style>{PAGE_CSS}</style>\n</head>\n<body>\n"
-        "  <h1>Iowa Liquor Sales Keyword Report</h1>\n"
+        "  <h1>Iowa Whiskey Sales Report</h1>\n"
         "  <div class=\"meta\">\n"
         f"    Generated {today_str}<br>\n"
-        f"    Keywords: {keyword_list}<br>\n"
+        f"    Tracking: {filter_description()}<br>\n"
         f"    Window: {esc(result['window_start'])} to {esc(result['window_end'])} "
         f"(the latest {LOOKBACK_DAYS} days of state data) &middot; {len(rows):,} matching row(s)<br>\n"
         f"    Newest date in state data: {esc(result['newest_date'])} "
         f"({result['lag_days']} days behind today) &middot; "
-        f"{result['total_rows']:,} rows scanned &middot; "
-        f"{result['total_matches']:,} total keyword matches this year\n"
+        f"{result['city_rows']:,} local rows scanned (of {result['total_rows']:,} statewide) &middot; "
+        f"{result['total_matches']:,} matching rows this year\n"
         "  </div>\n"
         f"  {summaries}\n  {main_section}\n  {fallback_section}\n"
         f"<script>{PAGE_JS}</script>\n</body>\n</html>\n"
@@ -516,7 +579,7 @@ def main():
     csv_path = os.path.join(OUTPUT_DIR, f"report-{today_str}.csv")
     latest_path = os.path.join(OUTPUT_DIR, "latest.html")
 
-    report_html = build_html_report(result, KEYWORDS)
+    report_html = build_html_report(result)
     with open(html_path, "w", encoding="utf-8") as f:
         f.write(report_html)
     with open(latest_path, "w", encoding="utf-8") as f:
